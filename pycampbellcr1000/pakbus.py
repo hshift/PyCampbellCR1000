@@ -99,14 +99,19 @@ class PakBus(object):
 
     def write(self, packet):
         '''Send packet over PakBus.'''
-        LOGGER.info('Packet data: %s' % bytes_to_hex(packet))
+        # BMP5 requests may contain security codes; never log their packet or
+        # framed bytes (including the signature derived from those bytes).
+        sensitive = len(packet) >= 8 and (struct.unpack('B', packet[4:5])[0] >> 4) == 1
+        if not sensitive:
+            LOGGER.info('Packet data: %s' % bytes_to_hex(packet))
         LOGGER.info('Calculate signature for packet')
         sign = self.compute_signature(packet)
         LOGGER.info('Calculate signature nullifier to create packet')
         nullifier = self.compute_signature_nullifier(sign)
         frame = self.quote(b''.join((packet, nullifier)))
         packet = b''.join((b'\xBD', frame, b'\xBD'))
-        LOGGER.info('Write: %s' % bytes_to_hex(packet))
+        if not sensitive:
+            LOGGER.info('Write: %s' % bytes_to_hex(packet))
         self.link.write(packet)
 
     def read(self):
@@ -376,6 +381,8 @@ class PakBus(object):
             msg = self.unpack_filedownload_response(msg)
         elif hdr['HiProtoCode'] == 1 and msg['MsgType'] == 0x9d:
             msg = self.unpack_fileupload_response(msg)
+        elif hdr['HiProtoCode'] == 1 and msg['MsgType'] == 0x9e:
+            msg = self.unpack_filecontrol_response(msg)
         elif hdr['HiProtoCode'] == 1 and msg['MsgType'] == 0xa1:
             msg = self.unpack_pleasewait_response(msg)
         else:
@@ -586,6 +593,45 @@ class PakBus(object):
         values, size = self.decode_bin(['Byte', 'UInt4'], msg['raw'][2:7])
         msg['RespCode'], msg['FileOffset'] = values
         msg['FileData'] = msg['raw'][7:]
+        return msg
+
+    def get_filecontrol_run_powerup_cmd(self, filename):
+        '''Request compilation/execution and power-up selection together.'''
+        return self._get_program_control_cmd(filename, 0x01)
+
+    def get_filecontrol_stop_cmd(self, filename):
+        '''Request that the running program stop, without deleting files.'''
+        return self._get_program_control_cmd(filename, 0x07)
+
+    def get_filecontrol_pause_cmd(self, filename):
+        '''Request that execution of the running program pause.'''
+        return self._get_program_control_cmd(filename, 0x0b)
+
+    def _get_program_control_cmd(self, filename, command):
+        if command not in (0x01, 0x07, 0x0b):
+            raise ValueError('Unsupported program control command')
+        if (isinstance(self.security_code, bool) or
+                not isinstance(self.security_code, int) or
+                not 0 <= self.security_code <= 0xffff):
+            raise ValueError('Invalid security code')
+        if not is_text(filename) or not filename or '\0' in filename:
+            raise ValueError('Invalid filename')
+        try:
+            filename.encode('ascii')
+        except UnicodeEncodeError:
+            raise ValueError('Invalid filename')
+        transac_id = self.transaction.next_id()
+        hdr = self.pack_header(0x1)
+        msg = self.encode_bin(['Byte', 'Byte', 'UInt2', 'ASCIIZ', 'Byte'],
+                              [0x1e, transac_id, self.security_code, filename, command])
+        return b''.join((hdr, msg)), transac_id
+
+    def unpack_filecontrol_response(self, msg):
+        '''Decode a complete File Control response, including rejection.'''
+        raw = msg['raw']
+        if len(raw) != 5 or raw[:1] != b'\x9e':
+            raise ValueError('Malformed File Control response')
+        msg['RespCode'], msg['HoldOff'] = struct.unpack(str('>BH'), raw[2:])
         return msg
 
     def unpack_pleasewait_response(self, msg):
