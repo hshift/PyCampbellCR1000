@@ -53,6 +53,15 @@ def test_assemble_fragments_requires_exact_contiguous_record():
         bus.parse_fragmented_record(table, 1, 123, [(0, data)])
 
 
+def test_collectdata_rejects_truncated_fixed_length_fields():
+    bus = PakBus(FakeLink())
+    table = [{'Header': {'TableName': b'T', 'TblInterval': (0, 0), 'TimeType': 14},
+              'Fields': [{'FieldName': b'v', 'FieldType': 'ASCII', 'Dimension': 4}]}]
+    raw = struct.pack('>HIHii', 1, 8, 1, 25, 1) + b'A\x00'
+    with pytest.raises(ValueError):
+        bus.parse_collectdata(raw, table)
+
+
 @pytest.mark.parametrize('time_type,timestamp,expected', [
     (12, struct.pack('>i', 25), (25, 0)),
     (13, (2512).to_bytes(6, 'big'), (25, 120000000)),

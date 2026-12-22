@@ -792,17 +792,10 @@ class PakBus(object):
             return (seconds, nanos), 8
         raise ValueError('unsupported record time type')
 
-    def parse_fragmented_record(self, tabledef, tablenbr, recnbr, fragments):
-        '''Decode a complete record assembled from (byte offset, bytes) pairs.
-
-        Offsets are measured from the beginning of the record's time field.
-        Reject missing, overlapping, and oversized fragments rather than
-        decoding an incomplete record as a measurement.
-        '''
+    def record_size(self, tabledef, tablenbr):
+        '''Return the encoded size of a timestamped fixed-width record.'''
         if not 1 <= tablenbr <= len(tabledef):
             raise ValueError('invalid table number')
-        if not 0 <= recnbr <= 0xffffffff:
-            raise ValueError('invalid record number')
         table = tabledef[tablenbr - 1]
         time_type = table['Header']['TimeType']
         time_sizes = {self.DATATYPE[name]['code']: self.DATATYPE[name]['size']
@@ -819,6 +812,18 @@ class PakBus(object):
             if size is None or dimension < 1:
                 raise ValueError('unsupported record field')
             expected += size * dimension
+        return expected
+
+    def parse_fragmented_record(self, tabledef, tablenbr, recnbr, fragments):
+        '''Decode a complete record assembled from (byte offset, bytes) pairs.
+
+        Offsets are measured from the beginning of the record's time field.
+        Reject missing, overlapping, and oversized fragments rather than
+        decoding an incomplete record as a measurement.
+        '''
+        if not 0 <= recnbr <= 0xffffffff:
+            raise ValueError('invalid record number')
+        expected = self.record_size(tabledef, tablenbr)
         parts = []
         offset = 0
         for position, data in fragments:
@@ -846,7 +851,9 @@ class PakBus(object):
             frag['TableNbr'], frag['BegRecNbr'] = values
             offset += size
 
-            # Provide table name
+            # Provide table name. Table numbers are one-based on the wire.
+            if not 1 <= frag['TableNbr'] <= len(tabledef):
+                raise ValueError('invalid table number')
             t_frag = tabledef[frag['TableNbr'] - 1]
             tablename = t_frag['Header']['TableName']
             frag['TableName'] = tablename
@@ -933,12 +940,16 @@ class PakBus(object):
                                 record['Fields'][fieldname] = values
                             else:
                                 record['Fields'][fieldname] = values[0]
+                        if offset + size > len(raw) - 1:
+                            raise ValueError('incomplete record field')
                         offset += size
                     frag['RecFrag'].append(record)
 
             recdata.append(frag)
 
-        # Get flag if more records exist
+        # Exactly one Boolean flag terminates the response.
+        if offset != len(raw) - 1 or raw[offset:offset + 1] not in (b'\x00', b'\x01'):
+            raise ValueError('invalid collect-data terminator')
         (more_rec,), size = self.decode_bin(['Bool'], raw[offset:])
         return recdata, more_rec
 
