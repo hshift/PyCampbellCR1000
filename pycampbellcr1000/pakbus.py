@@ -774,6 +774,24 @@ class PakBus(object):
             tabledef.append(item)
         return tabledef
 
+    def _record_time(self, raw, time_type):
+        '''Decode a record timestamp to seconds and nanoseconds since 1990.'''
+        if time_type == self.DATATYPE['Sec']['code']:
+            (seconds,) = struct.unpack('>i', raw[:4])
+            return (seconds, 0), 4
+        if time_type == self.DATATYPE['USec']['code']:
+            if len(raw) < 6:
+                raise ValueError('incomplete USec timestamp')
+            ticks = struct.unpack('>Q', b'\x00\x00' + raw[:6])[0]
+            seconds, hundredths = divmod(ticks, 100)
+            return (seconds, hundredths * 10000000), 6
+        if time_type == self.DATATYPE['NSec']['code']:
+            seconds, nanos = struct.unpack('>ii', raw[:8])
+            if not 0 <= nanos < 1000000000:
+                raise ValueError('invalid nanoseconds')
+            return (seconds, nanos), 8
+        raise ValueError('unsupported record time type')
+
     def parse_fragmented_record(self, tabledef, tablenbr, recnbr, fragments):
         '''Decode a complete record assembled from (byte offset, bytes) pairs.
 
@@ -786,9 +804,12 @@ class PakBus(object):
         if not 0 <= recnbr <= 0xffffffff:
             raise ValueError('invalid record number')
         table = tabledef[tablenbr - 1]
-        if table['Header']['TimeType'] != self.DATATYPE['NSec']['code']:
+        time_type = table['Header']['TimeType']
+        time_sizes = {self.DATATYPE[name]['code']: self.DATATYPE[name]['size']
+                      for name in ('Sec', 'USec', 'NSec')}
+        if time_type not in time_sizes:
             raise ValueError('unsupported record time type')
-        expected = 8  # NSec time of record, for interval and event tables
+        expected = time_sizes[time_type]
         for field in table['Fields']:
             fieldtype = field['FieldType']
             dimension = field['Dimension']
@@ -857,7 +878,8 @@ class PakBus(object):
                     timeofrec = None
                 else:
                     # interval data, read time of first record
-                    [timeofrec], size = self.decode_bin(['NSec'], raw[offset:])
+                    timeofrec, size = self._record_time(
+                        raw[offset:], t_frag['Header'].get('TimeType', 14))
                     offset += size
 
                 # Loop over all records
@@ -878,9 +900,10 @@ class PakBus(object):
                         record['TimeOfRec'] = nsec_to_time(next_timeofrec)
                     else:
                         # event-driven, time data precedes each record
-                        values, size = self.decode_bin(['NSec'], raw[offset:])
-                        record['TimeOfRecNSec'] = values[0]
-                        record['TimeOfRec'] = nsec_to_time(values[0])
+                        timevalue, size = self._record_time(
+                            raw[offset:], t_frag['Header'].get('TimeType', 14))
+                        record['TimeOfRecNSec'] = timevalue
+                        record['TimeOfRec'] = nsec_to_time(timevalue)
                         offset += size
 
                     # Loop over all field indices

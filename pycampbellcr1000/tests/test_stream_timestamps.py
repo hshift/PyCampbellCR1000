@@ -48,6 +48,21 @@ def test_assemble_fragments_requires_exact_contiguous_record():
                       [(0, b'')]):
         with pytest.raises(ValueError):
             bus.parse_fragmented_record(table, 1, 123, fragments)
-    table[0]['Header']['TimeType'] = 12
+    table[0]['Header']['TimeType'] = 99
     with pytest.raises(ValueError, match='time type'):
         bus.parse_fragmented_record(table, 1, 123, [(0, data)])
+
+
+@pytest.mark.parametrize('time_type,timestamp,expected', [
+    (12, struct.pack('>i', 25), (25, 0)),
+    (13, (2512).to_bytes(6, 'big'), (25, 120000000)),
+    (14, struct.pack('>ii', 25, 123456789), (25, 123456789)),
+])
+def test_record_time_types_and_fragments(time_type, timestamp, expected):
+    bus = PakBus(FakeLink())
+    table = [{'Header': {'TableName': b'T', 'TblInterval': (0, 0), 'TimeType': time_type},
+              'Fields': [{'FieldName': b'v', 'FieldType': 'UInt2', 'Dimension': 1}]}]
+    data = timestamp + struct.pack('>H', 42)
+    record = bus.parse_fragmented_record(table, 1, 123, [(0, data[:3]), (3, data[3:])])
+    assert record['TimeOfRecNSec'] == expected
+    assert record['Fields'] == {b'v': 42}
