@@ -774,6 +774,45 @@ class PakBus(object):
             tabledef.append(item)
         return tabledef
 
+    def parse_fragmented_record(self, tabledef, tablenbr, recnbr, fragments):
+        '''Decode a complete record assembled from (byte offset, bytes) pairs.
+
+        Offsets are measured from the beginning of the record's time field.
+        Reject missing, overlapping, and oversized fragments rather than
+        decoding an incomplete record as a measurement.
+        '''
+        if not 1 <= tablenbr <= len(tabledef):
+            raise ValueError('invalid table number')
+        if not 0 <= recnbr <= 0xffffffff:
+            raise ValueError('invalid record number')
+        table = tabledef[tablenbr - 1]
+        if table['Header']['TimeType'] != self.DATATYPE['NSec']['code']:
+            raise ValueError('unsupported record time type')
+        expected = 8  # NSec time of record, for interval and event tables
+        for field in table['Fields']:
+            fieldtype = field['FieldType']
+            dimension = field['Dimension']
+            size = self.DATATYPE[fieldtype]['size']
+            if fieldtype == 'ASCII':
+                size = 1
+            if size is None or dimension < 1:
+                raise ValueError('unsupported record field')
+            expected += size * dimension
+        parts = []
+        offset = 0
+        for position, data in fragments:
+            if position != offset or not data or offset + len(data) > expected:
+                raise ValueError('invalid record fragment')
+            parts.append(data)
+            offset += len(data)
+        if offset != expected:
+            raise ValueError('incomplete record')
+        raw = struct.pack('>HIH', tablenbr, recnbr, 1) + b''.join(parts) + b'\x00'
+        decoded, more = self.parse_collectdata(raw, tabledef)
+        if more or len(decoded) != 1 or len(decoded[0]['RecFrag']) != 1:
+            raise ValueError('invalid assembled record')
+        return decoded[0]['RecFrag'][0]
+
     def parse_collectdata(self, raw, tabledef, fieldnbr=[]):
         '''Parse data returned by Collectdata Response.'''
         offset = 0
@@ -831,14 +870,17 @@ class PakBus(object):
 
                     # Get TimeOfRec for interval data or event-driven tables
                     if timeofrec:  # interval data
-                        next_timeofrec = (timeofrec[0] + n * interval[0],
-                                          timeofrec[1] + n * interval[1])
+                        seconds = timeofrec[0] + n * interval[0]
+                        nanos = timeofrec[1] + n * interval[1]
+                        extra_seconds, nanos = divmod(nanos, 1000000000)
+                        next_timeofrec = (seconds + extra_seconds, nanos)
+                        record['TimeOfRecNSec'] = next_timeofrec
                         record['TimeOfRec'] = nsec_to_time(next_timeofrec)
                     else:
                         # event-driven, time data precedes each record
                         values, size = self.decode_bin(['NSec'], raw[offset:])
-                        record['TimeOfRec'] = values[0]
-                        record['TimeOfRec'] = nsec_to_time(record['TimeOfRec'])
+                        record['TimeOfRecNSec'] = values[0]
+                        record['TimeOfRec'] = nsec_to_time(values[0])
                         offset += size
 
                     # Loop over all field indices
